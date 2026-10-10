@@ -1,0 +1,231 @@
+﻿
+using System.Net;
+using System.Reflection;
+using System.Text;
+using MyHttpServer.Framework.Attributes;
+using MyHttpServer.Framework.HttpResponses;
+
+namespace MyHttpServer.Framework.Handlers;
+
+public class ControllerHandler : Handler
+{
+    public override async Task HandleRequest(HttpListenerContext context)
+    {
+        var request = context.Request;
+        var response = context.Response;
+
+        string[] strParams = request.Url!
+            .Segments
+            .Skip(1)
+            .Select(s => s.Trim('/'))
+            .Where(s => !string.IsNullOrEmpty(s))
+            .ToArray();
+
+        if (strParams.Length != 2)
+        {
+            if (Successor != null)
+                await Successor.HandleRequest(context);
+            else
+            {
+                response.StatusCode = 404;
+                response.Close();
+            }
+
+            return;
+        }
+
+        var assembly = Assembly.GetExecutingAssembly();
+
+        var controller = assembly.GetTypes()
+            .FirstOrDefault(t =>
+            {
+                var attr = t.GetCustomAttribute<HttpControllerAttribute>();
+
+                return attr != null &&
+                    attr.Route.Equals(
+                        strParams[0],
+                        StringComparison.OrdinalIgnoreCase);
+            });
+
+        if (controller == null)
+        {
+            if (Successor != null)
+                await Successor.HandleRequest(context);
+            else
+            {
+                response.StatusCode = 404;
+                response.Close();
+            }
+
+            return;
+        }
+
+        var method = controller.GetMethods()
+            .FirstOrDefault(m =>
+            {
+                string? route = null;
+
+                if (request.HttpMethod == "GET")
+                {
+                    route = m.GetCustomAttribute<GetAttribute>()?.Route;
+                }
+                else if (request.HttpMethod == "POST")
+                {
+                    route = m.GetCustomAttribute<PostAttribute>()?.Route;
+                }
+
+                return route != null &&
+                    route.Equals(
+                        strParams[1],
+                        StringComparison.OrdinalIgnoreCase);
+            });
+
+        if (method == null)
+        {
+            if (Successor != null)
+                await Successor.HandleRequest(context);
+            else
+            {
+                response.StatusCode = 404;
+                response.Close();
+            }
+
+            return;
+        }
+
+        var parameters = method.GetParameters();
+        var query = request.QueryString;
+
+        var form = new Dictionary<string, string>(
+            StringComparer.OrdinalIgnoreCase);
+
+        // Читаем тело только тогда, когда метод принимает [FromForm].
+        bool needsForm = parameters.Any(p =>
+            p.GetCustomAttribute<FromFormAttribute>() != null);
+
+        if (needsForm)
+        {
+            if (request.ContentType == null ||
+                !request.ContentType.StartsWith(
+                    "application/x-www-form-urlencoded",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                response.StatusCode = 415;
+                response.Close();
+                return;
+            }
+
+            using var reader = new StreamReader(
+                request.InputStream,
+                request.ContentEncoding);
+
+            string body = await reader.ReadToEndAsync();
+
+            foreach (string pair in body.Split('&'))
+            {
+                if (string.IsNullOrEmpty(pair))
+                    continue;
+
+                string[] parts = pair.Split('=', 2);
+
+                string key = WebUtility.UrlDecode(parts[0]);
+                string value = parts.Length > 1
+                    ? WebUtility.UrlDecode(parts[1])
+                    : "";
+
+                form[key] = value;
+            }
+        }
+
+        object[] args;
+
+        try
+        {
+            args = parameters.Select(p =>
+            {
+                if (p.ParameterType == typeof(HttpListenerContext))
+                    return (object)context;
+
+                string? value;
+
+                if (p.GetCustomAttribute<FromQueryAttribute>() != null)
+                {
+                    value = query[p.Name!];
+                }
+                else if (p.GetCustomAttribute<FromFormAttribute>() != null)
+                {
+                    form.TryGetValue(p.Name!, out value);
+                }
+                else
+                {
+                    throw new InvalidOperationException(
+                        $"У параметра {p.Name} не указан источник данных");
+                }
+
+                if (value == null)
+                {
+                    if (p.HasDefaultValue)
+                        return p.DefaultValue!;
+
+                    throw new InvalidOperationException(
+                        $"Не найден параметр: {p.Name}");
+                }
+
+                Type targetType =
+                    Nullable.GetUnderlyingType(p.ParameterType)
+                    ?? p.ParameterType;
+
+                return Convert.ChangeType(value, targetType)!;
+            }).ToArray();
+        }
+        catch (Exception)
+        {
+            response.StatusCode = 400;
+            response.Close();
+            return;
+        }
+
+        var result = method.Invoke(
+            Activator.CreateInstance(controller),
+            args);
+
+
+        if (result is Task task)
+        {
+            await task;
+
+            if (task.GetType().IsGenericType)
+            {
+                result = task.GetType()
+                    .GetProperty("Result")?
+                    .GetValue(task);
+            }
+            else
+            {
+                result = null;
+            }
+        }
+        
+        // if (result is IHttpResponseTypeResult responseResult)
+        // {
+        //     responseResult.Execute(context);
+        //     return;
+        // }
+
+        // Строковый результат записываем в HTTP-ответ.
+        if (result is string text)
+        {
+            byte[] buffer = Encoding.UTF8.GetBytes(text);
+
+            response.ContentType = "text/html; charset=utf-8";
+
+            response.ContentLength64 = buffer.Length;
+
+            await response.OutputStream.WriteAsync(buffer);
+            response.Close();
+            return;
+        }
+        
+        response.Close();
+    }
+}
